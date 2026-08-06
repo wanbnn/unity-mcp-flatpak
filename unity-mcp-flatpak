@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+# Keep the MCP protocol stream away from discovery commands. In particular,
+# Flatpak may inspect stdin even for commands that do not require input.
+exec 9<&0
+exec </dev/null
+
+readonly FLATPAK_APP_ID="${UNITY_HUB_FLATPAK_ID:-com.unity.UnityHub}"
+readonly CONNECTION_DIR="${UNITY_MCP_CONNECTION_DIR:-${HOME}/.unity/mcp/connections}"
+readonly FLATPAK_BIN="${UNITY_MCP_FLATPAK_BIN:-/usr/bin/flatpak}"
+
+project_path="${PWD}"
+relay_args=()
+
+usage() {
+    cat >&2 <<'EOF'
+Usage: unity-mcp-flatpak [--project-path PATH] [relay options]
+
+Runs Unity's MCP relay inside the active Unity Hub Flatpak sandbox while
+keeping stdin/stdout connected to the calling MCP client.
+EOF
+}
+
+while (($#)); do
+    case "$1" in
+        --mcp)
+            shift
+            ;;
+        --project-path)
+            if (($# < 2)); then
+                echo "unity-mcp-flatpak: --project-path requires a value" >&2
+                exit 2
+            fi
+            project_path="$2"
+            shift 2
+            ;;
+        --project-path=*)
+            project_path="${1#*=}"
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            relay_args+=("$1")
+            shift
+            ;;
+    esac
+done
+
+if [[ ! -x "$FLATPAK_BIN" ]]; then
+    echo "unity-mcp-flatpak: Flatpak executable not found: $FLATPAK_BIN" >&2
+    exit 1
+fi
+
+if ! command -v python3 >/dev/null 2>&1; then
+    echo "unity-mcp-flatpak: python3 is required for Unity bridge discovery" >&2
+    exit 1
+fi
+
+project_path="$(readlink -f -- "$project_path")"
+
+if [[ ! -d "$project_path" ]]; then
+    echo "unity-mcp-flatpak: project directory does not exist: $project_path" >&2
+    exit 1
+fi
+
+relay_bin="${UNITY_MCP_RELAY_BIN:-${HOME}/.unity/relay/relay_linux}"
+if [[ ! -x "$relay_bin" ]]; then
+    shopt -s nullglob
+    relay_candidates=(
+        "$project_path"/Library/PackageCache/com.unity.ai.assistant@*/RelayApp~/relay_linux
+    )
+    shopt -u nullglob
+
+    if ((${#relay_candidates[@]})); then
+        relay_bin="${relay_candidates[${#relay_candidates[@]} - 1]}"
+    fi
+fi
+
+if [[ ! -x "$relay_bin" ]]; then
+    echo "unity-mcp-flatpak: Unity MCP relay was not found" >&2
+    echo "unity-mcp-flatpak: install/enable Unity AI in the project and try again" >&2
+    exit 1
+fi
+relay_bin="$(readlink -f -- "$relay_bin")"
+
+if [[ ! -d "$CONNECTION_DIR" ]]; then
+    echo "unity-mcp-flatpak: Unity connection directory was not found" >&2
+    echo "unity-mcp-flatpak: open the project in Unity and enable MCP first" >&2
+    exit 1
+fi
+
+mapfile -t bridge_records < <(
+    python3 - "$CONNECTION_DIR" "$project_path" <<'PY'
+import glob
+import json
+import os
+import sys
+
+connection_dir, project_path = sys.argv[1:]
+records = []
+
+for filename in glob.glob(os.path.join(connection_dir, "bridge-*.json")):
+    try:
+        with open(filename, encoding="utf-8") as stream:
+            data = json.load(stream)
+        if os.path.realpath(data.get("project_path", "")) != project_path:
+            continue
+        socket_path = data.get("connection_path", "")
+        if socket_path:
+            records.append((os.path.getmtime(filename), socket_path))
+    except (OSError, ValueError, TypeError):
+        continue
+
+for _, socket_path in sorted(records, reverse=True):
+    print(socket_path)
+PY
+)
+
+if ((${#bridge_records[@]} == 0)); then
+    echo "unity-mcp-flatpak: no MCP bridge found for project: $project_path" >&2
+    echo "unity-mcp-flatpak: keep that project open in Unity and try again" >&2
+    exit 1
+fi
+
+user_id="$(id -u)"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/${user_id}}"
+export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=${XDG_RUNTIME_DIR}/bus}"
+
+# Unity may take a moment to recreate its socket after a domain reload.
+for _ in {1..40}; do
+    while IFS=$'\t' read -r instance application _pid; do
+        [[ "$application" == "$FLATPAK_APP_ID" ]] || continue
+
+        for socket_path in "${bridge_records[@]}"; do
+            probe="$(
+                "$FLATPAK_BIN" enter "$instance" sh -c \
+                    'if [ -S "$1" ] && [ -x "$2" ]; then printf ready; fi' \
+                    sh "$socket_path" "$relay_bin" </dev/null 2>/dev/null || true
+            )"
+
+            if [[ "$probe" == "ready" ]]; then
+                exec 0<&9
+                exec 9<&-
+                exec "$FLATPAK_BIN" enter "$instance" "$relay_bin" --mcp \
+                    --project-path "$project_path" "${relay_args[@]}"
+            fi
+        done
+    done < <("$FLATPAK_BIN" ps --columns=instance,application,pid </dev/null 2>/dev/null)
+
+    sleep 0.25
+done
+
+echo "unity-mcp-flatpak: could not find the Unity sandbox containing the MCP socket" >&2
+echo "unity-mcp-flatpak: keep Unity open on $project_path and try again" >&2
+exit 1
